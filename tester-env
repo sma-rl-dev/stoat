@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Stoat tester-env CLI
+# Usage: ./tester-env <command> [--run-id <id>] [--port <port>]
+# Commands: deploy, reset, stop, status, logs, seed, verify, help
+#
+# Source layout (this prospect):
+#   .                     stoatchat/stoatchat @ v0.16.5 (7eaa89a1), Rust backend
+#   for-web/              stoatchat/for-web @ stoat-for-web-v0.17.0 (9fd140a),
+#                         vendored plain editable dir (submodules pinned:
+#                         stoat.js e88f6aa2, solid-livekit-components a67176da)
+#   tester-env.d/         fixed secrets, livekit.yml, Caddyfile, whitelabel
+#                         assets (self-hosted pin e091f5a5) + host templates
+#   Dockerfile.tester-env builds every backend binary into one image
+#   docker-compose.tester-env.yml  builds all app services from source
+
+RUN_ID="default"
+PORT="8100"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.tester-env.yml"
+CFG_DIR="${SCRIPT_DIR}/tester-env.d"
+
+CREDENTIALS_EMAIL="stoat-admin@stoat.local"
+CREDENTIALS_PASSWORD="StoatAdmin!2026"
+CREDENTIALS_USERNAME="stoatadmin"
+
+refresh_names() {
+    local suffix=""
+    if [[ "${RUN_ID}" != "default" ]]; then
+        suffix="-${RUN_ID}"
+    fi
+
+    COMPOSE_PROJECT="tester-env-stoat${suffix}"
+    # IMAGE_TAG set by scripts/rl-env to a content-addressed tag so identical
+    # (baseline, patch-set) combos share an image. Manual invocations get :dev.
+    IMAGE_NAME="${IMAGE_TAG:-tester-env-stoat:dev}"
+    # The app builds absolute URLs (API/ws/media origins baked into for-web at
+    # container start). Default to the browser-visible origin so the runner's
+    # browser container can reach it (see docs/APP_CLI_PATTERN.md).
+    BASE_URL="${BASE_URL:-${TESTER_ENV_BROWSER_ORIGIN:-http://localhost:${PORT}}}"
+    # Host-side probe origin: the host cannot resolve host.docker.internal.
+    LOCAL_URL="http://localhost:${PORT}"
+}
+
+usage() {
+    cat <<'EOF'
+Stoat tester-env CLI
+
+Commands:
+  deploy    Render config, build from source, start stack, create fixed admin user
+  reset     Stop and remove containers + volumes (clean slate; keeps images)
+  stop      Stop containers (preserves data)
+  status    Show running state, URL and credentials
+  logs      Tail stack logs
+  seed      Populate the deterministic "Harbor Watch" community via the API
+            (idempotent: re-running repairs the exact seeded state)
+  verify    Assert the exact seeded state over the authenticated API
+            (fails on any stray entity; stable, machine-readable output)
+  help      Show this help
+
+Options: --run-id <id> (isolation suffix), --port <port> (default 8100)
+Env: IMAGE_TAG (content-addressed image tag), TESTER_ENV_BROWSER_ORIGIN /
+     BASE_URL (public origin; defaults to http://localhost:<port>)
+EOF
+}
+
+compose() {
+    docker compose \
+        -p "${COMPOSE_PROJECT}" \
+        -f "${COMPOSE_FILE}" \
+        --project-directory "${SCRIPT_DIR}" \
+        "$@"
+}
+
+compose_env() {
+    COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT}" \
+    IMAGE_TAG="${IMAGE_NAME}" \
+    PORT="${PORT}" \
+    compose "$@"
+}
+
+render_config() {
+    local gen="${CFG_DIR}/generated"
+    local url="${BASE_URL%/}"
+    local host="${url#*://}"
+    mkdir -p "${gen}"
+
+    sed -e "s|__PUBLIC_URL__|${url}|g" "${CFG_DIR}/Revolt.toml.in" > "${gen}/Revolt.toml"
+    sed -e "s|__PUBLIC_URL__|${url}|g" "${CFG_DIR}/stoat.json.in" > "${gen}/stoat.json"
+    sed -e "s|__PUBLIC_URL__|${url}|g" -e "s|__PUBLIC_HOST__|${host}|g" \
+        "${CFG_DIR}/env.web.in" > "${gen}/env.web"
+
+    echo "==> Rendered tester-env config for origin ${url} (tester-env.d/generated/)"
+}
+
+wait_for_health() {
+    local attempt
+    for attempt in $(seq 1 120); do
+        if curl -sf --max-time 5 "${LOCAL_URL}/api/" >/dev/null 2>&1; then
+            echo "==> API healthy after ${attempt} checks at ${LOCAL_URL}/api/"
+            return 0
+        fi
+        sleep 5
+    done
+    echo "Error: stack did not become healthy at ${LOCAL_URL}/api/" >&2
+    compose_env logs --tail 60 >&2 || true
+    exit 1
+}
+
+api() {
+    # api <method> <path> [json-body] [session-token]
+    local method="$1" path="$2" body="${3:-}" token="${4:-}"
+    local args=(-s -o /tmp/tester-env-stoat-api.out -w '%{http_code}'
+        -X "${method}" "${LOCAL_URL}/api${path}"
+        -H 'Content-Type: application/json')
+    [[ -n "${body}" ]] && args+=(--data "${body}")
+    [[ -n "${token}" ]] && args+=(-H "x-session-token: ${token}")
+    curl "${args[@]}"
+}
+
+register_admin() {
+    echo "==> Creating fixed admin user ${CREDENTIALS_EMAIL}..."
+    local code
+    code=$(api POST /auth/account/create \
+        "{\"email\":\"${CREDENTIALS_EMAIL}\",\"password\":\"${CREDENTIALS_PASSWORD}\"}")
+    if [[ "${code}" != 2* ]]; then
+        echo "    account/create -> HTTP ${code} (user may already exist), verifying via login"
+    else
+        echo "    account/create -> HTTP ${code}"
+    fi
+
+    code=$(api POST /auth/session/login \
+        "{\"email\":\"${CREDENTIALS_EMAIL}\",\"password\":\"${CREDENTIALS_PASSWORD}\",\"friendly_name\":null}")
+    if [[ "${code}" != "200" ]]; then
+        echo "Error: login as ${CREDENTIALS_EMAIL} returned HTTP ${code}:" >&2
+        cat /tmp/tester-env-stoat-api.out >&2 || true
+        return 1
+    fi
+    echo "    auth/login -> HTTP 200"
+
+    local token
+    token=$(python3 -c 'import json,sys; print(json.load(open("/tmp/tester-env-stoat-api.out"))["token"])' 2>/dev/null || true)
+    if [[ -z "${token}" ]]; then
+        echo "Error: could not parse session token from login response" >&2
+        return 1
+    fi
+
+    code=$(api POST /onboard/complete "{\"username\":\"${CREDENTIALS_USERNAME}\"}" "${token}")
+    if [[ "${code}" == 2* ]]; then
+        echo "    onboard/complete -> HTTP ${code} (username ${CREDENTIALS_USERNAME})"
+    else
+        # 400 AlreadyOnboarded is the expected idempotent case.
+        if grep -q 'AlreadyOnboarded' /tmp/tester-env-stoat-api.out 2>/dev/null; then
+            echo "    onboard/complete -> already onboarded (idempotent)"
+        else
+            echo "Error: onboard/complete returned HTTP ${code}:" >&2
+            cat /tmp/tester-env-stoat-api.out >&2 || true
+            return 1
+        fi
+    fi
+    rm -f /tmp/tester-env-stoat-api.out
+}
+
+cmd_deploy() {
+    render_config
+
+    echo "==> Building images from source: ${IMAGE_NAME} (+ for-web image)..."
+    echo "    (cold build compiles the full Rust workspace; cache mounts make"
+    echo "     retries resume and mutations cheap)"
+    compose_env build
+
+    echo "==> Starting stack (project ${COMPOSE_PROJECT}, port ${PORT})..."
+    compose_env up -d --no-build
+
+    wait_for_health
+    register_admin
+
+    echo "==> Deployment complete."
+    echo "    URL:      ${BASE_URL%/}/"
+    echo "    Login:    ${CREDENTIALS_EMAIL} / ${CREDENTIALS_PASSWORD}"
+    echo "    Username: ${CREDENTIALS_USERNAME} (open registration also works)"
+}
+
+cmd_reset() {
+    echo "==> Resetting: removing containers and volumes of ${COMPOSE_PROJECT}..."
+    compose_env down -v --remove-orphans
+    echo "==> Reset complete (images kept)."
+}
+
+cmd_stop() {
+    echo "==> Stopping stack ${COMPOSE_PROJECT} (data preserved)..."
+    compose_env stop
+    echo "==> Stopped."
+}
+
+cmd_status() {
+    echo "==> Project: ${COMPOSE_PROJECT}"
+    compose_env ps
+    echo
+    if curl -sf --max-time 5 "${LOCAL_URL}/" >/dev/null 2>&1; then
+        echo "==> Web UI:    ${LOCAL_URL}/ responds (HTTP 200)"
+    else
+        echo "==> Web UI:    ${LOCAL_URL}/ NOT responding"
+    fi
+    if curl -sf --max-time 5 "${LOCAL_URL}/api/" >/dev/null 2>&1; then
+        echo "==> API:       ${LOCAL_URL}/api/ responds (HTTP 200)"
+    else
+        echo "==> API:       ${LOCAL_URL}/api/ NOT responding"
+    fi
+    echo "==> Login:     ${CREDENTIALS_EMAIL} / ${CREDENTIALS_PASSWORD} (username ${CREDENTIALS_USERNAME})"
+}
+
+cmd_seed() {
+    echo "==> Seeding deterministic 'Harbor Watch' community via ${LOCAL_URL}/api ..."
+    python3 "${CFG_DIR}/seed.py" "${LOCAL_URL}"
+}
+
+cmd_verify() {
+    echo "==> Verifying seeded state via ${LOCAL_URL}/api ..."
+    python3 "${CFG_DIR}/verify.py" "${LOCAL_URL}"
+}
+
+cmd_logs() {
+    compose_env logs --tail 200 "$@"
+}
+
+main() {
+    local cmd="${1:-help}"
+    shift || true
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --run-id) RUN_ID="$2"; shift 2 ;;
+            --port) PORT="$2"; shift 2 ;;
+            *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
+        esac
+    done
+    refresh_names
+
+    case "${cmd}" in
+        deploy) cmd_deploy ;;
+        reset) cmd_reset ;;
+        stop) cmd_stop ;;
+        status) cmd_status ;;
+        logs) cmd_logs ;;
+        seed) cmd_seed ;;
+        verify) cmd_verify ;;
+        help|-h|--help) usage ;;
+        *) echo "Unknown command: ${cmd}" >&2; usage; exit 1 ;;
+    esac
+}
+
+main "$@"

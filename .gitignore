@@ -15,3 +15,7 @@ livekit.yml
 .idea
 .vscode/launch.json
 .mise/config.local.toml
+
+# tester-env (SMA): generated config is rendered per-origin at deploy time
+tester-env.d/generated/
+__pycache__/

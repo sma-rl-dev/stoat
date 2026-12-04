@@ -1,0 +1,24 @@
+# Host overrides for Stoat v0.16.5, rendered from tester-env (the file
+# self-hosted's generate_config.sh would produce). The full default config is
+# compiled into the binaries (crates/core/config/Revolt.toml: open
+# registration, no SMTP verification, no hCaptcha); this file only overrides
+# host URLs, livekit wiring and assets, mirroring self-hosted main @ 0c740a74.
+
+[hosts]
+app = "__PUBLIC_URL__"
+api = "__PUBLIC_URL__/api"
+events = "__PUBLIC_URL__/ws"
+autumn = "__PUBLIC_URL__/autumn"
+january = "__PUBLIC_URL__/january"
+gifbox = "__PUBLIC_URL__/gifbox"
+
+[features]
+assets = "__PUBLIC_URL__/stoat-assets"
+
+[hosts.livekit]
+worldwide = "__PUBLIC_URL__/livekit"
+
+[api.livekit.nodes.worldwide]
+url = "http://livekit:7880"
+lat = 0.0
+lon = 0.0

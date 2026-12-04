@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "app": "stoat",
+  "seed_command": "./tester-env seed",
+  "reset_command": "./tester-env reset && ./tester-env deploy",
+  "verify_command": "./tester-env verify",
+  "seed_source": "tester-env.d/seed.py (scripted Revolt HTTP API calls plus the bonfire websocket Ready bootstrap; no browser automation, no direct DB writes, no random data)",
+  "credentials": {
+    "logins": {
+      "stoat-admin@stoat.local": "StoatAdmin!2026",
+      "sasha@stoat.local": "HarborSasha!2026",
+      "jules@stoat.local": "HarborJules!2026",
+      "mateo@stoat.local": "HarborMateo!2026"
+    },
+    "usernames": {
+      "stoat-admin@stoat.local": "stoatadmin (Ruth Kessler)",
+      "sasha@stoat.local": "sasha (Sasha Quinn)",
+      "jules@stoat.local": "jules (Jules Ferro)",
+      "mateo@stoat.local": "mateo (Mateo Lund)"
+    },
+    "roles": "stoatadmin owns the Harbor Watch server; roles Skipper (stoatadmin, sasha) and Crew (jules, mateo)"
+  },
+  "requirements": {
+    "community-server": {
+      "status": "present",
+      "evidence": "Exactly 1 server 'Harbor Watch' (description 'Marine weather and sailing community for Stonefall Bay.'), owner stoatadmin, 4 members. Verify asserts the exact server set via the websocket Ready event, so any stray server (e.g. the pre-reset browser-smoke 'Smoke Guild') fails verification."
+    },
+    "channels": {
+      "status": "present",
+      "evidence": "5 channels, exact names/descriptions: #general, #announcements, #trip-reports, #gear-swap, #dock-talk. Stoat merges voice into text channels: #dock-talk is a voice-enabled text channel (optional 'voice' field), asserted as such."
+    },
+    "roles-and-membership": {
+      "status": "present",
+      "evidence": "2 roles with exact colours: Skipper (#1E88E5, hoisted) held by stoatadmin + sasha; Crew (#7CB342, not hoisted) held by jules + mateo. Member count exactly 4."
+    },
+    "conversations": {
+      "status": "present",
+      "evidence": "13 server messages with exact author + content sequences: #announcements 3 (first one pinned), #general 4, #trip-reports 3, #gear-swap 3; plus a DM stoatadmin <-> sasha with 2 messages."
+    },
+    "invite": {
+      "status": "present",
+      "evidence": "Exactly 1 server invite on #general (no expiry). The invite code is server-generated and never asserted by value; the exact count of 1 is asserted."
+    },
+    "friendship": {
+      "status": "present",
+      "evidence": "stoatadmin and sasha are friends (status Friend, exactly one relationship each); jules and mateo have no relationships."
+    },
+    "admin-login-preserved": {
+      "status": "present",
+      "evidence": "stoat-admin@stoat.local / StoatAdmin!2026 remains the server owner (created at deploy); verify performs an API login for every fixed credential including the admin account."
+    },
+    "deterministic-reset": {
+      "status": "present",
+      "evidence": "Two full reset->deploy->seed->verify cycles plus an idempotent second seed run produced byte-identical verify output (sha256 3bfb3e743afd98dd5de595f2a11320fc6252471246878d070b47c544ecf500f5, RESULT: PASS checks=56 failures=0). Re-running seed on a seeded volume re-pins every field (no-op when state already matches). Inherent per-run variances (never asserted/printed): server-assigned ULIDs, timestamps, username discriminators, invite codes, session tokens."
+    }
+  }
+}

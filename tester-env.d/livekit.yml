@@ -1,0 +1,19 @@
+rtc:
+  use_external_ip: true
+  port_range_start: 50000
+  port_range_end: 50100
+  tcp_port: 7881
+
+redis:
+  address: redis:6379
+
+turn:
+  enabled: false
+
+keys:
+  f9f4ff93ac8f: 19f70c0beaeb172bb5fa0a3fbfde8f9faa4268eada28d6cf
+
+webhook:
+  api_key: f9f4ff93ac8f
+  urls:
+  - "http://voice-ingress:8500/worldwide"

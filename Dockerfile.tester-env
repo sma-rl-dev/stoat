@@ -1,0 +1,39 @@
+# syntax=docker/dockerfile:1
+# Stoat backend, all services in one image built from this workspace
+# (stoatchat/stoatchat v0.16.5, commit 7eaa89a1). One image carries every
+# release binary; docker-compose.tester-env.yml selects the service binary
+# via `command:`.
+#
+# Mutation-friendly caching: cargo registry and target dir live in BuildKit
+# cache mounts, so an interrupted cold build resumes from cache on retry and
+# a small source change only recompiles the affected workspace crates.
+
+FROM rust:1.92.0-slim-trixie AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates make pkg-config libdav1d-dev libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /home/rust/src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN --mount=type=cache,id=stoat-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=stoat-cargo-target,target=/home/rust/src/target \
+    cargo build --locked --release \
+    && mkdir -p /out \
+    && for bin in delta bonfire autumn january gifbox crond pushd voice-ingress; do \
+        cp "target/release/revolt-$bin" /out/; \
+    done
+
+FROM debian:13-slim
+
+# libdav1d: runtime AVIF decoding for autumn (see crates/services/autumn).
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates libdav1d7 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /out/ /usr/local/bin/
+
+ENV ROCKET_ADDRESS=0.0.0.0
+CMD ["revolt-delta"]

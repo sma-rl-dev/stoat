@@ -1,4 +1,12 @@
 Dockerfile
 target
 .mongo
-.env
+.env# tester-env (SMA): backend image needs only Cargo.toml/Cargo.lock/crates
+for-web
+tester-env
+tester-env.d
+tester-env-seed.json
+docker-compose.tester-env.yml
+Dockerfile.tester-env
+DEPLOY-SMA.md
+.git
